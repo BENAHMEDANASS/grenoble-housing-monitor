@@ -34,19 +34,18 @@ jobs:
           restore-keys: |
             housing-seen-
 
-      - name: Seed initial state on first run (0 spam)
-        if: steps.cache-seen.outputs.cache-hit != 'true'
+      - name: Run multi-site check (seed only if no prior seen_listings.json)
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-        run: python housing_monitor.py --seed
-
-      - name: Run multi-site check (0 AI tokens)
-        if: steps.cache-seen.outputs.cache-hit == 'true'
-        env:
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-        run: python housing_monitor.py --once
+        run: |
+          if [ ! -f seen_listings.json ]; then
+            echo "First run: seeding initial listings..."
+            python housing_monitor.py --seed
+          else
+            echo "Restored seen_listings.json: checking for new listings..."
+            python housing_monitor.py --once
+          fi
 
       - name: Save cache and seen listings
         if: always()
