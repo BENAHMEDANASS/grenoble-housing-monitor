@@ -1,0 +1,57 @@
+name: Multi-Site Housing Monitor
+
+on:
+  schedule:
+    - cron: '4,19,34,49 * * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: housing-monitor
+  cancel-in-progress: false
+
+jobs:
+  check-housing:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Restore cache and seen listings
+        id: cache-seen
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            seen_listings.json
+            listing_cache.json
+          key: housing-seen-${{ github.run_id }}
+          restore-keys: |
+            housing-seen-
+
+      - name: Seed initial state on first run (0 spam)
+        if: steps.cache-seen.outputs.cache-hit != 'true'
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python housing_monitor.py --seed
+
+      - name: Run multi-site check (0 AI tokens)
+        if: steps.cache-seen.outputs.cache-hit == 'true'
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python housing_monitor.py --once
+
+      - name: Save cache and seen listings
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            seen_listings.json
+            listing_cache.json
+          key: housing-seen-${{ github.run_id }}

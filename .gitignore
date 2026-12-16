@@ -1,0 +1,7 @@
+config.json
+seen_listings.json
+listing_cache.json
+monitor.log
+monitor.log.*
+__pycache__/
+*.pyc
