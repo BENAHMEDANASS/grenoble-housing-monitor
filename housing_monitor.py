@@ -15,12 +15,13 @@ from __future__ import annotations
 
 import argparse
 import ctypes
-from datetime import datetime
+from datetime import datetime, timedelta
 import html
 from html.parser import HTMLParser
 import json
 import logging
 from logging.handlers import RotatingFileHandler
+import math
 import os
 from pathlib import Path
 import random
@@ -42,10 +43,36 @@ BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
 SEEN_PATH = BASE_DIR / "seen_listings.json"
 CACHE_PATH = BASE_DIR / "listing_cache.json"
+COMMUTE_CACHE_PATH = BASE_DIR / "commute_cache.json"
 LOG_PATH = BASE_DIR / "monitor.log"
 
 CROUS_BASE_URL = "https://trouverunlogement.lescrous.fr"
 CROUS_SEARCH_PATH = "/tools/48/search"
+
+# Laboratoire GAEL: 1241 rue des residences, 38400 Saint-Martin-d'Heres
+GAEL_LAT = 45.1912
+GAEL_LON = 5.7695
+MTAG_OTP_URL = "https://data.mobilites-m.fr/api/routers/default/plan"
+
+CITY_FALLBACK_COORDS: dict[str, tuple[float, float]] = {
+    "grenoble": (45.1885, 5.7245),
+    "saint-martin-d-heres": (45.1822, 5.7654),
+    "saint-martin-d'heres": (45.1822, 5.7654),
+    "gieres": (45.1835, 5.7920),
+    "echirolles": (45.1428, 5.7180),
+    "fontaine": (45.1932, 5.6848),
+    "sassenage": (45.2110, 5.6650),
+    "meylan": (45.2085, 5.7795),
+    "la tronche": (45.2060, 5.7440),
+    "eybens": (45.1485, 5.7505),
+    "seyssins": (45.1565, 5.6795),
+    "seyssinet": (45.1790, 5.6895),
+    "voiron": (45.3665, 5.5905),
+    "rives": (45.3510, 5.5020),
+    "chambery": (45.5646, 5.9178),
+    "la ravoire": (45.5572, 5.9675),
+    "la-ravoire": (45.5572, 5.9675),
+}
 
 DEFAULT_CONFIG: dict = {
     "sources": {
@@ -493,6 +520,11 @@ def fetch_lacartedescolocs_listings(cfg: dict, cache: dict, logger: logging.Logg
         city_match = re.search(r"\b(?:à|a)\s+([^|]+)", title)
         location = clean_ws(city_match.group(1)) if city_match else city_hint
 
+        lat_m = re.search(r'property="place:location:latitude"\s+content="(-?\d+\.\d+)"', detail_html, re.I)
+        lon_m = re.search(r'property="place:location:longitude"\s+content="(-?\d+\.\d+)"', detail_html, re.I)
+        lat = float(lat_m.group(1)) if lat_m else None
+        lon = float(lon_m.group(1)) if lon_m else None
+
         # On /locations/, keep only standalone rooms/studios (not huge multi-bedroom full apartments)
         if kind == "studio" and re.search(r"\b(?:[3-9]|1\d)\s*(?:pièces|pieces|chambres)\b", strip_accents(title)):
             kind = "coloc"
@@ -502,6 +534,9 @@ def fetch_lacartedescolocs_listings(cfg: dict, cache: dict, logger: logging.Logg
             "source": "LaCarteDesColocs",
             "title": title,
             "location": location,
+            "lat": lat,
+            "lon": lon,
+            "coords_approx": False,
             "price_eur": price_eur,
             "price_text": price_text,
             "kind": kind,
@@ -664,10 +699,13 @@ def fetch_toitchezmoi_listings(cfg: dict, cache: dict, logger: logging.Logger) -
             re.S | re.I,
         )
         in_basin = False
+        host_lat: float | None = None
+        host_lon: float | None = None
         for lat_s, lon_s in coords_m:
             lat_v, lon_v = float(lat_s), float(lon_s)
             if min_lat <= lat_v <= max_lat and min_lon <= lon_v <= max_lon:
                 in_basin = True
+                host_lat, host_lon = lat_v, lon_v
                 break
         if coords_m and not in_basin:
             continue
@@ -702,6 +740,9 @@ def fetch_toitchezmoi_listings(cfg: dict, cache: dict, logger: logging.Logger) -
             "source": "ToitChezMoi",
             "title": title,
             "location": locality,
+            "lat": host_lat,
+            "lon": host_lon,
+            "coords_approx": False,
             "price_eur": price_eur,
             "price_text": price_text,
             "kind": "service_room",
@@ -713,10 +754,128 @@ def fetch_toitchezmoi_listings(cfg: dict, cache: dict, logger: logging.Logger) -
 
 
 # ---------------------------------------------------------------------------
+# Commute & Distance Calculation to Laboratoire GAEL (M TAG + TER fallback)
+# ---------------------------------------------------------------------------
+
+def haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    """Return great-circle distance in kilometers between two coordinates."""
+    r = 6371.0
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dp = math.radians(lat2 - lat1)
+    dl = math.radians(lon2 - lon1)
+    a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+    return 2 * r * math.atan2(math.sqrt(a), math.sqrt(1 - a))
+
+
+def next_weekday_str() -> str:
+    """Return the next Monday-Friday date (YYYY-MM-DD) for live GTFS queries."""
+    dt = datetime.now() + timedelta(days=1)
+    while dt.weekday() >= 5:
+        dt += timedelta(days=1)
+    return dt.strftime("%Y-%m-%d")
+
+
+def resolve_coords(item: dict) -> tuple[float | None, float | None, bool]:
+    """Return (lat, lon, is_approx) using exact listing coords or city fallback."""
+    if item.get("lat") is not None and item.get("lon") is not None:
+        return float(item["lat"]), float(item["lon"]), bool(item.get("coords_approx", False))
+    norm_loc = strip_accents(f"{item.get('location', '')} {item.get('title', '')}")
+    for city, coords in CITY_FALLBACK_COORDS.items():
+        if strip_accents(city) in norm_loc:
+            return coords[0], coords[1], True
+    return None, None, True
+
+
+def _format_otp_legs(itin: dict) -> str:
+    parts: list[str] = []
+    for leg in itin.get("legs", []):
+        mode = leg.get("mode", "")
+        mins = max(1, round(leg.get("duration", 0) / 60))
+        if mode == "WALK":
+            if leg.get("duration", 0) >= 60:
+                parts.append(f"Marche {mins}m")
+        else:
+            route = leg.get("routeShortName") or mode
+            parts.append(f"{mode} {route} {mins}m")
+    return " + ".join(parts) if parts else "Transit"
+
+
+def compute_commute_to_gael(item: dict, commute_cache: dict, logger: logging.Logger) -> tuple[int | None, str]:
+    """Compute door-to-door Tram/Bus commute time & distance to Laboratoire GAEL."""
+    lat, lon, is_approx = resolve_coords(item)
+    if lat is None or lon is None:
+        return None, "Distance inconnue"
+
+    dist_km = haversine_km(lat, lon, GAEL_LAT, GAEL_LON)
+    norm_loc = strip_accents(f"{item.get('location', '')} {item.get('title', '')}")
+    approx_tag = " [centre-ville]" if is_approx else ""
+
+    cache_key = f"{lat:.4f},{lon:.4f}"
+    now_ts = time.time()
+    cached = commute_cache.get(cache_key)
+    if cached and (now_ts - cached.get("ts", 0)) < 604800:
+        dur = cached.get("minutes")
+        summary = cached.get("summary", "")
+        if summary:
+            return dur, f"{summary}{approx_tag} ({dist_km:.1f} km)"
+
+    # Query official Grenoble M TAG OpenTripPlanner API (0 tokens, no API key)
+    params = urllib.parse.urlencode({
+        "fromPlace": f"{lat},{lon}",
+        "toPlace": f"{GAEL_LAT},{GAEL_LON}",
+        "mode": "TRANSIT,WALK",
+        "date": next_weekday_str(),
+        "time": "08:30:00",
+        "numItineraries": "6",
+        "maxWalkDistance": "1800",
+    })
+    dur_min: int | None = None
+    summary = ""
+    try:
+        raw = fetch_text(f"{MTAG_OTP_URL}?{params}", timeout=12)
+        data = json.loads(raw)
+        itins = data.get("plan", {}).get("itineraries", [])
+        transit = [
+            it for it in itins
+            if any(leg.get("mode") not in ("WALK", None) for leg in it.get("legs", []))
+        ]
+        if transit:
+            best = min(transit, key=lambda x: x.get("duration", 999999))
+            dur_min = max(1, round(best["duration"] / 60))
+            summary = f"~{dur_min} min ({_format_otp_legs(best)})"
+        elif itins:
+            best_walk = min(itins, key=lambda x: x.get("duration", 999999))
+            walk_min = max(1, round(best_walk["duration"] / 60))
+            if walk_min <= 25:
+                dur_min = walk_min
+                summary = f"~{walk_min} min a pied"
+    except Exception as exc:
+        logger.debug("M TAG OTP lookup failed for %s: %s", cache_key, exc)
+
+    if not summary:
+        if "chambery" in norm_loc or "la ravoire" in norm_loc:
+            dur_min = 60
+            summary = "~55-65 min (TER Chambery -> Gieres 42m + Tram B)"
+        elif "voiron" in norm_loc or "rives" in norm_loc:
+            dur_min = 45
+            summary = "~35-50 min (TER -> Grenoble/Gieres + Tram B/C)"
+        else:
+            summary = "Trajet M TAG non dispo"
+
+    commute_cache[cache_key] = {"ts": now_ts, "minutes": dur_min, "summary": summary}
+    return dur_min, f"{summary}{approx_tag} ({dist_km:.1f} km)"
+
+
+# ---------------------------------------------------------------------------
 # Unified Filtering, Scoring & Alerts
 # ---------------------------------------------------------------------------
 
-def evaluate_listing(item: dict, cfg: dict) -> tuple[bool, int, list[str], str]:
+def evaluate_listing(
+    item: dict,
+    cfg: dict,
+    commute_cache: dict | None = None,
+    logger: logging.Logger | None = None,
+) -> tuple[bool, int, list[str], str]:
     """Filter and score a normalized listing.
 
     Returns (accepted, score, tags, reject_reason).
@@ -770,6 +929,16 @@ def evaluate_listing(item: dict, cfg: dict) -> tuple[bool, int, list[str], str]:
     if price is not None and price > max_budget:
         return False, 0, [], f"hors_budget:{price}>{max_budget}"
 
+    # 5b. Commute time & distance to Laboratoire GAEL
+    commute_min: int | None = None
+    commute_text = "Non calcule"
+    if commute_cache is not None and logger is not None:
+        commute_min, commute_text = compute_commute_to_gael(item, commute_cache, logger)
+        if commute_min is not None and commute_min > 65:
+            return False, 0, [], f"trajet_trop_long:{commute_min}m"
+    item["commute_min"] = commute_min
+    item["commute_text"] = commute_text
+
     # 6. Scoring (0 - 100)
     score = 0
     tags: list[str] = []
@@ -790,7 +959,23 @@ def evaluate_listing(item: dict, cfg: dict) -> tuple[bool, int, list[str], str]:
         score += 15
         tags.append("Studio/CROUS <= 450 EUR")
 
-    if any(k in norm_all for k in ("saint-martin-d'heres", "saint-martin-dheres", "gieres", "condillac", "gabriel faure", "campus")):
+    if commute_min is not None:
+        if commute_min <= 15:
+            score += 25
+            tags.append(f"~{commute_min} min GAEL")
+        elif commute_min <= 30:
+            score += 20
+            tags.append(f"~{commute_min} min GAEL")
+        elif commute_min <= 45:
+            score += 15
+            tags.append(f"~{commute_min} min GAEL")
+        elif commute_min <= 60:
+            score += 10
+            tags.append(f"~{commute_min} min GAEL")
+        else:
+            score += 5
+            tags.append(f"~{commute_min} min GAEL (limite)")
+    elif any(k in norm_all for k in ("saint-martin-d'heres", "saint-martin-dheres", "gieres", "condillac", "gabriel faure", "campus")):
         score += 25
         tags.append("Proche GAEL (SMH/Gieres)")
     elif any(k in norm_all for k in ("grenoble", "fontaine", "echirolles", "meylan", "la tronche", "eybens", "seyssins", "seyssinet")):
@@ -800,7 +985,7 @@ def evaluate_listing(item: dict, cfg: dict) -> tuple[bool, int, list[str], str]:
         score += 10
         tags.append("Axe TER (Chambery/Voiron/Rives)")
 
-    if any(k in norm_all for k in ("tram b", "tram c")):
+    if any(k in norm_all for k in ("tram b", "tram c")) or "TRAM B" in commute_text or "TRAM C" in commute_text:
         score += 5
         tags.append("Tram B/C")
 
@@ -951,10 +1136,12 @@ def send_telegram(cfg: dict, text: str) -> bool:
 def format_alert_message(item: dict) -> str:
     tags_line = " | ".join(item.get("tags", []))
     snippet = item.get("description", "")[:220]
+    commute = item.get("commute_text", "N/A")
     return (
         f"[{item['source']}] Score {item['score']}/100\n"
         f"{item['title']}\n"
         f"Lieu: {item['location']}\n"
+        f"Trajet GAEL: {commute}\n"
         f"Prix: {item['price_text']}\n"
         f"Points: {tags_line}\n"
         f"Details: {snippet}\n"
@@ -995,6 +1182,7 @@ def collect_all_ranked(cfg: dict, logger: logging.Logger) -> tuple[list[dict], i
         raw_items.extend(fetch_toitchezmoi_listings(cfg, cache, logger))
 
     save_json_file(CACHE_PATH, cache)
+    commute_cache = load_json_file(COMMUTE_CACHE_PATH, {})
 
     # Deduplicate by URL and evaluate
     seen_urls: set[str] = set()
@@ -1004,12 +1192,13 @@ def collect_all_ranked(cfg: dict, logger: logging.Logger) -> tuple[list[dict], i
         if not u or u in seen_urls:
             continue
         seen_urls.add(u)
-        ok, score, tags, _ = evaluate_listing(item, cfg)
+        ok, score, tags, _ = evaluate_listing(item, cfg, commute_cache, logger)
         if ok:
             item["score"] = score
             item["tags"] = tags
             accepted.append(item)
 
+    save_json_file(COMMUTE_CACHE_PATH, commute_cache)
     accepted.sort(
         key=lambda x: (-x["score"], x["price_eur"] if x["price_eur"] is not None else 9999.0, x["source"])
     )
@@ -1078,6 +1267,7 @@ def print_top_report(ranked: list[dict], total_scanned: int, limit: int, send_to
     for idx, item in enumerate(top, 1):
         lines.append(
             f"{idx}. [{item['source']}] Score {item['score']}/100 | {item['price_text']} | {item['location']}\n"
+            f"   Trajet GAEL: {item.get('commute_text', 'N/A')}\n"
             f"   {item['title']}\n"
             f"   Tags: {', '.join(item['tags'])}\n"
             f"   {item['url']}\n"
@@ -1090,6 +1280,7 @@ def print_top_report(ranked: list[dict], total_scanned: int, limit: int, send_to
         for idx, item in enumerate(top[:8], 1):
             tg_lines.append(
                 f"{idx}) [{item['source']}] {item['score']}/100 - {item['price_text']} ({item['location']})\n"
+                f"Trajet GAEL: {item.get('commute_text', 'N/A')}\n"
                 f"{item['title']}\n{item['url']}"
             )
         send_telegram(cfg, "\n\n".join(tg_lines))

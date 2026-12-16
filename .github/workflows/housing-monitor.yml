@@ -29,6 +29,7 @@ jobs:
           path: |
             seen_listings.json
             listing_cache.json
+            commute_cache.json
           key: housing-seen-${{ github.run_id }}
           restore-keys: |
             housing-seen-
@@ -54,4 +55,5 @@ jobs:
           path: |
             seen_listings.json
             listing_cache.json
+            commute_cache.json
           key: housing-seen-${{ github.run_id }}
